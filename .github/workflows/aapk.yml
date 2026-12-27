@@ -1,0 +1,168 @@
+name: Gerar APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Criar o projeto Android
+        run: |
+          mkdir -p android/app/src/main/java/br/narrador/vozes android/app/src/main/assets
+          cp ./*.html android/app/src/main/assets/index.html
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'NarradorDeVozes'
+          include ':app'
+          EOF
+
+          cat > android/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'br.narrador.vozes'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'br.narrador.vozes'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Narrador de Vozes"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:largeHeap="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+                      android:theme="@android:style/Theme.Material.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > android/app/src/main/java/br/narrador/vozes/MainActivity.java <<'EOF'
+          package br.narrador.vozes;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+          import java.io.IOException;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private static final String INICIO = "https://app.narrador.local/index.html";
+
+              // Faz o botão "Baixar MP3" entregar o arquivo ao Android
+              private static final String SCRIPT =
+                  "const a = document.getElementById('baixar');"
+                + "a.addEventListener('click', async e => {"
+                + "  e.preventDefault();"
+                + "  const blob = await (await fetch(a.href)).blob();"
+                + "  const r = new FileReader();"
+                + "  r.onload = () => Android.salvar(a.download, r.result.split(',')[1]);"
+                + "  r.readAsDataURL(blob);"
+                + "});";
+
+              @Override
+              protected void onCreate(Bundle estado) {
+                  super.onCreate(estado);
+                  WebView web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  web.addJavascriptInterface(this, "Android");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                          if (!INICIO.equals(req.getUrl().toString())) return null;
+                          try {
+                              return new WebResourceResponse("text/html", "UTF-8", getAssets().open("index.html"));
+                          } catch (IOException e) {
+                              return null;
+                          }
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView v, String url) {
+                          v.evaluateJavascript(SCRIPT, null);
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl(INICIO);
+              }
+
+              @JavascriptInterface
+              public void salvar(String nome, String base64) {
+                  String aviso = "MP3 salvo na pasta Downloads";
+                  try {
+                      ContentValues dados = new ContentValues();
+                      dados.put(MediaStore.Downloads.DISPLAY_NAME, nome);
+                      dados.put(MediaStore.Downloads.MIME_TYPE, "audio/mpeg");
+                      dados.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, dados);
+                      try (OutputStream saida = getContentResolver().openOutputStream(uri)) {
+                          saida.write(Base64.decode(base64, Base64.DEFAULT));
+                      }
+                  } catch (Exception e) {
+                      aviso = "Não foi possível salvar: " + e.getMessage();
+                  }
+                  final String texto = aviso;
+                  runOnUiThread(() -> Toast.makeText(this, texto, Toast.LENGTH_LONG).show());
+              }
+          }
+          EOF
+
+      - name: Compilar
+        run: gradle -p android assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NarradorDeVozes-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
